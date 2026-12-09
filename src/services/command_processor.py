@@ -75,6 +75,7 @@ COMMAND_FIELDS = (
 COMMAND_NAMES = {
     "register",
     "process_ecr",
+    "opening_balances",
     "annual_interest",
     "taxable_interest",
     "remittance_charge",
@@ -87,6 +88,9 @@ _COMMAND_ARGUMENTS: Mapping[str, frozenset[str]] = {
     "register": frozenset({"establishments_file", "members_file"}),
     "process_ecr": frozenset(
         {"ecr_file", "source_batch_id", "wages_at_joining"}
+    ),
+    "opening_balances": frozenset(
+        {"uans", "initial_balances"}
     ),
     "annual_interest": frozenset(
         {
@@ -261,6 +265,44 @@ class CommandProcessor:
                 source_batch_id=args.get("source_batch_id"),
             )
             return f"processed {len(result.postings)} ECR record(s)"
+
+        if command.name == "opening_balances":
+            uans = _parse_uans(args["uans"])
+            for uan in uans:
+                self._validate_registered_member(uan)
+
+            new_balances = _parse_initial_balances(args["initial_balances"])
+            live_state = self.state.ledger.state
+            for uan in uans:
+                if any(
+                    transaction.uan == uan
+                    for transaction in live_state.transactions.values()
+                ):
+                    raise ValueError(
+                        f"cannot set opening balances for UAN {uan!r} "
+                        "after ledger transactions exist"
+                    )
+
+            all_balances = dict(live_state.initial_balances)
+            for key, amount in new_balances.items():
+                if key[0] not in uans:
+                    raise ValueError(
+                        f"initial balance UAN {key[0]!r} is not in this "
+                        "opening_balances command"
+                    )
+                existing = all_balances.get(key)
+                if existing is not None and existing != amount:
+                    raise ValueError(
+                        f"initial balance for {key[0]!r}/{key[1].value} "
+                        "conflicts with the repository"
+                    )
+                all_balances[key] = amount
+
+            self.state.ledger.state = replace(
+                live_state,
+                initial_balances=all_balances,
+            )
+            return f"recorded opening balances for {len(uans)} member(s)"
 
         if command.name == "annual_interest":
             uans = _parse_uans(args["uans"])
@@ -522,6 +564,7 @@ class CommandProcessor:
         required: Mapping[str, frozenset[str]] = {
             "register": frozenset(),
             "process_ecr": frozenset({"wages_at_joining"}),
+            "opening_balances": frozenset({"uans", "initial_balances"}),
             "annual_interest": frozenset(
                 {"uans", "financial_year_start", "annual_interest_rate"}
             ),
@@ -563,6 +606,29 @@ class CommandProcessor:
     ) -> dict[str, str]:
         normalized = dict(values)
         try:
+            if name == "opening_balances":
+                uans = _parse_uans(values["uans"])
+                normalized["uans"] = ";".join(uans)
+                new_balances = _parse_initial_balances(
+                    values["initial_balances"]
+                )
+                for balance_uan, _ledger_type in new_balances:
+                    if balance_uan not in uans:
+                        raise ValueError(
+                            f"initial balance UAN {balance_uan!r} is not "
+                            "in this opening_balances command"
+                        )
+                for uan in uans:
+                    missing_ledgers = {
+                        ledger_type
+                        for ledger_type in LedgerType
+                        if (uan, ledger_type) not in new_balances
+                    }
+                    if missing_ledgers:
+                        raise ValueError(
+                            f"initial balances for {uan!r} require all three "
+                            "ledger types"
+                        )
             if name in {"annual_interest", "taxable_interest"}:
                 normalized["financial_year_start"] = str(
                     _parse_integer(values["financial_year_start"], "financial_year_start")

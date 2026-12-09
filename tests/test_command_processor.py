@@ -1,9 +1,12 @@
 import csv
+from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from src.main import main
+from src.models.ledger_transaction import LedgerType, TransactionType
 from src.services.command_processor import (
     COMMAND_FIELDS,
     CommandProcessingError,
@@ -98,6 +101,27 @@ def _project(tmp_path: Path) -> Path:
         "status",
     ), [])
     return tmp_path
+
+
+def _add_second_member_with_ecr(root: Path) -> None:
+    members_path = root / "data" / "members.csv"
+    with members_path.open(encoding="utf-8", newline="") as source:
+        members = list(csv.DictReader(source))
+    second_member = dict(members[0])
+    second_member.update(uan="UAN-2", name="Member Two")
+    _write_csv(
+        members_path,
+        MEMBER_HEADERS,
+        members + [second_member],
+    )
+
+    ecr_path = root / "data" / "ecr.csv"
+    with ecr_path.open(encoding="utf-8", newline="") as source:
+        ecr_rows = list(csv.DictReader(source))
+    for row in ecr_rows:
+        row["uan"] = "UAN-2"
+        row["source_record_id"] = "ECR-ROW-2"
+    _write_csv(ecr_path, ECR_HEADERS, ecr_rows)
 
 
 def _command_row(command: str, **values: str) -> dict[str, str]:
@@ -379,6 +403,291 @@ def test_failed_annual_interest_command_keeps_live_state_unchanged(
         processor.execute(commands[1])
 
     assert processor.state.ledger.state is original_state
+
+
+def test_opening_balances_before_transactions_preserves_other_member_history(
+    tmp_path: Path,
+) -> None:
+    root = _project(tmp_path)
+    _add_second_member_with_ecr(root)
+    processor = CommandProcessor(root)
+    commands = processor.validate_rows(
+        [
+            _command_row("register"),
+            _command_row("process_ecr", wages_at_joining="UAN-2=0"),
+            _command_row(
+                "opening_balances",
+                uans="UAN-1",
+                initial_balances=(
+                    "UAN-1:EMPLOYEE_EPF=100.25;"
+                    "UAN-1:EMPLOYER_EPF=200.50;"
+                    "UAN-1:EPS=300.75"
+                ),
+            ),
+        ]
+    )
+    processor.execute(commands[0])
+    processor.execute(commands[1])
+
+    before = processor.state.ledger.state
+    result = processor.execute(commands[2])
+    after = processor.state.ledger.state
+
+    assert result == "recorded opening balances for 1 member(s)"
+    assert after.initial_balances == {
+        ("UAN-1", LedgerType.EMPLOYEE_EPF): Decimal("100.25"),
+        ("UAN-1", LedgerType.EMPLOYER_EPF): Decimal("200.50"),
+        ("UAN-1", LedgerType.EPS): Decimal("300.75"),
+    }
+    assert after.transactions is before.transactions
+    assert after.employee_snapshots is before.employee_snapshots
+    assert after.employer_snapshots is before.employer_snapshots
+    assert after.eps_snapshots is before.eps_snapshots
+    assert any(tx.uan == "UAN-2" for tx in after.transactions.values())
+    assert all(
+        tx.transaction_type is not TransactionType.INTEREST_CREDIT
+        for tx in after.transactions.values()
+    )
+
+
+def test_opening_balances_are_rejected_after_member_transactions(
+    tmp_path: Path,
+) -> None:
+    processor = CommandProcessor(_project(tmp_path))
+    commands = processor.validate_rows(
+        [
+            _command_row("register"),
+            _command_row("process_ecr", wages_at_joining="UAN-1=0"),
+            _command_row(
+                "opening_balances",
+                uans="UAN-1",
+                initial_balances=(
+                    "UAN-1:EMPLOYEE_EPF=100;"
+                    "UAN-1:EMPLOYER_EPF=200;"
+                    "UAN-1:EPS=300"
+                ),
+            ),
+        ]
+    )
+    processor.execute(commands[0])
+    processor.execute(commands[1])
+    before = processor.state.ledger.state
+
+    with pytest.raises(ValueError, match="after ledger transactions exist"):
+        processor.execute(commands[2])
+
+    assert processor.state.ledger.state is before
+    assert before.initial_balances == {}
+
+
+def test_opening_balances_reject_unregistered_member(
+    tmp_path: Path,
+) -> None:
+    processor = CommandProcessor(_project(tmp_path))
+    commands = processor.validate_rows(
+        [
+            _command_row("register"),
+            _command_row(
+                "opening_balances",
+                uans="UNKNOWN-UAN",
+                initial_balances=(
+                    "UNKNOWN-UAN:EMPLOYEE_EPF=10;"
+                    "UNKNOWN-UAN:EMPLOYER_EPF=20;"
+                    "UNKNOWN-UAN:EPS=30"
+                ),
+            ),
+        ]
+    )
+    processor.execute(commands[0])
+    before = processor.state.ledger.state
+
+    with pytest.raises(ValueError, match="unknown member UAN"):
+        processor.execute(commands[1])
+
+    assert processor.state.ledger.state is before
+
+
+def test_opening_balances_multiple_members_fail_atomically(
+    tmp_path: Path,
+) -> None:
+    root = _project(tmp_path)
+    _add_second_member_with_ecr(root)
+    processor = CommandProcessor(root)
+    commands = processor.validate_rows(
+        [
+            _command_row("register"),
+            _command_row("process_ecr", wages_at_joining="UAN-2=0"),
+            _command_row(
+                "opening_balances",
+                uans="UAN-1;UAN-2",
+                initial_balances=(
+                    "UAN-1:EMPLOYEE_EPF=10;"
+                    "UAN-1:EMPLOYER_EPF=20;"
+                    "UAN-1:EPS=30;"
+                    "UAN-2:EMPLOYEE_EPF=40;"
+                    "UAN-2:EMPLOYER_EPF=50;"
+                    "UAN-2:EPS=60"
+                ),
+            ),
+        ]
+    )
+    processor.execute(commands[0])
+    processor.execute(commands[1])
+    before = processor.state.ledger.state
+    before_initial_balances = deepcopy(before.initial_balances)
+    before_transactions = deepcopy(before.transactions)
+    before_employee_snapshots = deepcopy(before.employee_snapshots)
+    before_employer_snapshots = deepcopy(before.employer_snapshots)
+    before_eps_snapshots = deepcopy(before.eps_snapshots)
+
+    with pytest.raises(ValueError, match="UAN 'UAN-2'.*ledger transactions exist"):
+        processor.execute(commands[2])
+
+    after = processor.state.ledger.state
+    assert after is before
+    assert after.initial_balances == before_initial_balances
+    assert after.transactions == before_transactions
+    assert after.employee_snapshots == before_employee_snapshots
+    assert after.employer_snapshots == before_employer_snapshots
+    assert after.eps_snapshots == before_eps_snapshots
+
+
+def test_opening_balances_reject_negative_values_and_duplicates(
+    tmp_path: Path,
+) -> None:
+    processor = CommandProcessor(_project(tmp_path))
+    valid_fields = {
+        "command": "opening_balances",
+        "uans": "UAN-1",
+        "initial_balances": (
+            "UAN-1:EMPLOYEE_EPF=1;"
+            "UAN-1:EMPLOYER_EPF=2;"
+            "UAN-1:EPS=3"
+        ),
+    }
+    for balances, error in (
+        (
+            "UAN-1:EMPLOYEE_EPF=-1;"
+            "UAN-1:EMPLOYER_EPF=2;"
+            "UAN-1:EPS=3",
+            "cannot be negative",
+        ),
+        (
+            "UAN-1:EMPLOYEE_EPF=1;"
+            "UAN-1:EMPLOYEE_EPF=1;"
+            "UAN-1:EMPLOYER_EPF=2;"
+            "UAN-1:EPS=3",
+            "duplicate initial balance",
+        ),
+    ):
+        row = dict(valid_fields, initial_balances=balances)
+        with pytest.raises(CommandProcessingError, match=error):
+            processor.validate_rows([row])
+
+
+def test_opening_balances_reject_duplicate_uans(
+    tmp_path: Path,
+) -> None:
+    processor = CommandProcessor(_project(tmp_path))
+
+    with pytest.raises(CommandProcessingError, match="uans contains duplicate"):
+        processor.validate_rows(
+            [
+                _command_row(
+                    "opening_balances",
+                    uans="UAN-1;UAN-1",
+                    initial_balances=(
+                        "UAN-1:EMPLOYEE_EPF=1;"
+                        "UAN-1:EMPLOYER_EPF=2;"
+                        "UAN-1:EPS=3"
+                    ),
+                )
+            ]
+        )
+
+
+def test_opening_balances_reject_missing_ledger_entry(
+    tmp_path: Path,
+) -> None:
+    processor = CommandProcessor(_project(tmp_path))
+
+    with pytest.raises(
+        CommandProcessingError,
+        match="require all three ledger types",
+    ):
+        processor.validate_rows(
+            [
+                _command_row(
+                    "opening_balances",
+                    uans="UAN-1",
+                    initial_balances=(
+                        "UAN-1:EMPLOYEE_EPF=1;"
+                        "UAN-1:EMPLOYER_EPF=2"
+                    ),
+                )
+            ]
+        )
+
+
+def test_opening_balances_reject_extra_ledger_entry_uan(
+    tmp_path: Path,
+) -> None:
+    processor = CommandProcessor(_project(tmp_path))
+
+    with pytest.raises(
+        CommandProcessingError,
+        match="initial balance UAN 'UAN-2'.*not in this opening_balances",
+    ):
+        processor.validate_rows(
+            [
+                _command_row(
+                    "opening_balances",
+                    uans="UAN-1",
+                    initial_balances=(
+                        "UAN-2:EMPLOYEE_EPF=1;"
+                        "UAN-2:EMPLOYER_EPF=2;"
+                        "UAN-2:EPS=3"
+                    ),
+                )
+            ]
+        )
+
+
+def test_opening_balances_reject_conflicting_existing_value(
+    tmp_path: Path,
+) -> None:
+    processor = CommandProcessor(_project(tmp_path))
+    commands = processor.validate_rows(
+        [
+            _command_row("register"),
+            _command_row(
+                "opening_balances",
+                uans="UAN-1",
+                initial_balances=(
+                    "UAN-1:EMPLOYEE_EPF=10;"
+                    "UAN-1:EMPLOYER_EPF=20;"
+                    "UAN-1:EPS=30"
+                ),
+            ),
+            _command_row(
+                "opening_balances",
+                uans="UAN-1",
+                initial_balances=(
+                    "UAN-1:EMPLOYEE_EPF=11;"
+                    "UAN-1:EMPLOYER_EPF=20;"
+                    "UAN-1:EPS=30"
+                ),
+            ),
+        ]
+    )
+    processor.execute(commands[0])
+    processor.execute(commands[1])
+    before = processor.state.ledger.state
+
+    with pytest.raises(ValueError, match="conflicts with the repository"):
+        processor.execute(commands[2])
+
+    assert processor.state.ledger.state is before
 
 
 def test_taxable_interest_executes_after_annual_interest_in_same_run(

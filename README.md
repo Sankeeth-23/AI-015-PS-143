@@ -66,6 +66,7 @@ verified.
 |---|---|
 | `register` | Read establishments and members and register them atomically. |
 | `process_ecr` | Calculate contributions and post ECR rows; requires explicit `wages_at_joining`. |
+| `opening_balances` | Set all three ledger opening balances for registered members before any ledger transactions are posted. |
 | `annual_interest` | Post BR-06 interest for requested members using explicit FY and rate; starting history must be known. |
 | `taxable_interest` | Run BR-07 classification using matching annual-interest results from this same process when applicable. |
 | `remittance_charge` | Assess one explicit full-settlement payment event separately from member ledgers. |
